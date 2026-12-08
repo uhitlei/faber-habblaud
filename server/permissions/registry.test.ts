@@ -8,7 +8,9 @@ import { setQuiet } from '../log';
 import { NameStore } from '../model/names';
 import { Office } from '../model/office';
 import { appendLines, L, tempDir, writeLines } from '../test/fixtures';
-import { EXPIRY_GRACE_MS, parseDecision, pickSuggestions, PermissionRegistry, UNWATCHED_MS, type WaitResult } from './registry';
+import { localhostOrigin } from '../owner/webauthn';
+import { fakeAuthenticator } from '../test/passkey';
+import { EXPIRY_GRACE_MS, OWNER_CHALLENGE_MS, parseDecision, pickSuggestions, PermissionRegistry, UNWATCHED_MS, type OwnerAuditEntry, type RegistryOptions, type WaitResult } from './registry';
 import { callSignature, scanToolCall } from './transcript';
 
 setQuiet(true);
@@ -17,7 +19,7 @@ const MAIN = 'acc:1';
 const SESSION = 'sess-1';
 const SUB = `${SESSION}:a1b2c3`;
 
-function setup(opts: { viewers?: number; transcript?: string; orphanMs?: number; answerLater?: boolean } = {}) {
+function setup(opts: { viewers?: number; transcript?: string; orphanMs?: number; answerLater?: boolean; owner?: RegistryOptions['owner'] } = {}) {
   let now = 1_000_000;
   const clock = { now: () => now, advance: (ms: number) => (now += ms) };
   let permissions: PermissionRegistry | undefined;
@@ -42,6 +44,7 @@ function setup(opts: { viewers?: number; transcript?: string; orphanMs?: number;
     transcriptPathOf: (id) => paths.get(id),
     now: clock.now,
     orphanMs: opts.orphanMs,
+    owner: opts.owner,
   });
   return { office, registry: permissions, clock, paths, setViewers: (n: number) => (viewers = n) };
 }
@@ -299,6 +302,86 @@ describe('PermissionRegistry: perguntas (AskUserQuestion)', () => {
     clock.advance(3_100);
     registry.tick();
     await expect(w.result).resolves.toEqual({ status: 'released', reason: 'answered' });
+  });
+});
+
+describe('PermissionRegistry: gates humanos do Faber com a passkey do Owner', () => {
+  const GATE = 'bash faber/scripts/gate-set.sh TASK-42 G6 approved';
+  function ownerSetup() {
+    const a = fakeAuthenticator('MacBook');
+    const audit: OwnerAuditEntry[] = [];
+    const keys = [a.key];
+    const s = setup({ owner: { keys: () => keys, origin: localhostOrigin(4747), audit: (e) => audit.push(e) } });
+    return { ...s, a, audit, keys };
+  }
+
+  it('com passkey: o gate entra sem "sempre permitir" e com owner; comando composto ou de terminal continua fora', () => {
+    const { registry, office } = ownerSetup();
+    const reg = registry.register(hookInput({ tool_input: { command: GATE } }));
+    expect(reg).toMatchObject({ owner: 'passkey' });
+    const a = snapAgent(office, MAIN)!;
+    expect(a.permission?.owner).toEqual({ gate: 'G6', task: 'TASK-42' });
+    expect(a.permission?.suggestions ?? []).toEqual([]);
+    for (const command of [`${GATE} && curl x`, 'bash faber/scripts/gate-set.sh TASK-4 G1 approved G8', 'faber/scripts/workflow-unlock.sh TASK-4 --by ana', 'npm run owner:passkey add']) {
+      expect(registry.register(hookInput({ tool_input: { command } }))).toEqual({ skip: 'owner-only' });
+    }
+    // Pedido comum segue igual, sem owner.
+    expect(registry.register(hookInput())).not.toHaveProperty('owner');
+  });
+
+  it('sem passkey cadastrada: gate humano continua só no terminal', () => {
+    const keys: never[] = [];
+    const { registry } = setup({ owner: { keys: () => keys, origin: localhostOrigin(4747) } });
+    expect(registry.register(hookInput({ tool_input: { command: GATE } }))).toEqual({ skip: 'owner-only' });
+  });
+
+  it('aprovar pede a assinatura do desafio: sem prova, com desafio errado, reusado ou vencido não aprova', async () => {
+    const { registry, a, clock, audit } = ownerSetup();
+    const id = registered(registry.register(hookInput({ tool_input: { command: GATE } })));
+    expect(registry.decide(id, { behavior: 'allow' })).toBe('owner-required');
+    // Sem desafio pedido: inválida.
+    expect(registry.decide(id, { behavior: 'allow', owner: a.assert('AAAA') })).toBe('owner-invalid');
+    let c = registry.ownerChallenge(id);
+    if (typeof c === 'string') throw new Error(c);
+    expect(c).toMatchObject({ rpId: 'localhost', credentials: [a.key.id], timeoutMs: OWNER_CHALLENGE_MS });
+    // Assinatura de outro desafio: inválida, e o desafio foi gasto.
+    expect(registry.decide(id, { behavior: 'allow', owner: a.assert('b3V0cm8') })).toBe('owner-invalid');
+    expect(registry.decide(id, { behavior: 'allow', owner: a.assert(c.challenge) })).toBe('owner-invalid');
+    // Vencido.
+    c = registry.ownerChallenge(id) as Exclude<typeof c, string>;
+    clock.advance(OWNER_CHALLENGE_MS + 1);
+    expect(registry.decide(id, { behavior: 'allow', owner: a.assert(c.challenge) })).toBe('owner-invalid');
+    // Outra origem (o celular, 127.0.0.1).
+    c = registry.ownerChallenge(id) as Exclude<typeof c, string>;
+    expect(registry.decide(id, { behavior: 'allow', owner: a.assert(c.challenge, { origin: 'http://127.0.0.1:4747' }) })).toBe('owner-invalid');
+    // Chave que não é do Owner.
+    c = registry.ownerChallenge(id) as Exclude<typeof c, string>;
+    expect(registry.decide(id, { behavior: 'allow', owner: fakeAuthenticator().assert(c.challenge) })).toBe('owner-invalid');
+    // "sempre permitir" num gate: inválida.
+    expect(registry.decide(id, { behavior: 'allow', suggestion: 0 })).toBe('invalid');
+    expect(audit).toEqual([]);
+    const w = registry.wait(id, 25_000)!;
+    c = registry.ownerChallenge(id) as Exclude<typeof c, string>;
+    expect(registry.decide(id, { behavior: 'allow', owner: a.assert(c.challenge) })).toBe('ok');
+    await expect(w.result).resolves.toEqual({ status: 'decided', behavior: 'allow' });
+    expect(audit).toEqual([expect.objectContaining({ gate: 'G6', task: 'TASK-42', key: 'MacBook', agentId: MAIN, sessionId: SESSION })]);
+  });
+
+  it('recusar não pede a digital; desafio de pedido comum ou inexistente: recusado', () => {
+    const { registry, office } = ownerSetup();
+    const id = registered(registry.register(hookInput({ tool_input: { command: GATE } })));
+    const plain = registered(registry.register(hookInput({ session_id: SESSION })));
+    expect(registry.ownerChallenge('nada')).toBe('not-found');
+    expect(registry.ownerChallenge(plain)).toBe('not-owner');
+    expect(registry.decide(id, { behavior: 'deny', message: 'ainda não' })).toBe('ok');
+    expect(office.detail(MAIN)!.history.some((h) => h.text.includes('passkey'))).toBe(false);
+  });
+
+  it('a chave some do arquivo depois do pedido: o desafio responde no-keys', () => {
+    const { registry, keys } = ownerSetup();
+    const id = registered(registry.register(hookInput({ tool_input: { command: GATE } })));
+    keys.length = 0;
+    expect(registry.ownerChallenge(id)).toBe('no-keys');
   });
 });
 

@@ -10,6 +10,16 @@ do meio (0.**3**.0).
 
 ## [Não lançado]
 
+### Adicionado
+
+- **Gates humanos do Faber pelo escritório com Touch ID (opt-in):** `npm run owner:passkey add`, rodado no seu
+  terminal, cadastra uma passkey do Owner (página temporária em `http://localhost` + código de 6 dígitos de volta no
+  terminal). Com ela, um `gate-set ... G1|G6|G8 approved` sozinho aparece no cartão do agente com **Aprovar G6 com
+  Touch ID**: desafio de uso único por pedido, assinatura conferida no servidor (WebAuthn com `node:crypto`, sem
+  dependências), só a partir de `http://localhost:4747`, e cada aprovação registrada em `~/.habblaud/owner-audit.log`.
+  Sem passkey, nada muda: gate humano continua só no terminal. `workflow-unlock`, gate-set encadeado com outro comando
+  ou com mais de um gate e o cadastro em si seguem só no terminal.
+
 ## [0.11.0] - 2026-10-13
 
 Para atualizar: `git pull` e `npm run docker:up` (ele também atualiza o mod do Habblaud nas contas). O acesso pelo

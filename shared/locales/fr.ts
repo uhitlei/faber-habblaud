@@ -2637,4 +2637,30 @@ export const FR: Readonly<Record<string, string>> = {
   "Falha ao ler a fábrica Faber: {0}": "Impossible de lire l’usine Faber : {0}",
   "✋ {0} aguarda você no {1} ({2}){3}": "✋ {0} vous attend à {1} ({2}){3}",
   "⛔ {0} bloqueada: {1}": "⛔ {0} bloquée : {1}",
+
+  // personagens (client/src/ui/settings.ts)
+  "Personagens": "Personnages",
+  "Traço suave": "Trait doux",
+  "Pixel art": "Pixel art",
+
+  // gates humanos do Faber com a passkey do Owner (client/src/ui/passkey.ts, permission.ts, server/permissions)
+  "Aprovar gate humano com a passkey só funciona com o escritório ao vivo.": "Approuver un gate humain avec la passkey ne fonctionne qu'avec le bureau en direct.",
+  "Este navegador não aceita passkeys: aprove no terminal.": "Ce navigateur ne prend pas en charge les passkeys : approuvez dans le terminal.",
+  "Para aprovar com Touch ID, abra o Habblaud em {0}. Daqui, aprove no terminal.": "Pour approuver avec Touch ID, ouvrez Habblaud sur {0}. D'ici, approuvez dans le terminal.",
+  "Touch ID cancelado ou o tempo acabou. Tente de novo ou aprove no terminal.": "Touch ID annulé ou délai dépassé. Réessayez ou approuvez dans le terminal.",
+  "O navegador recusou a passkey neste endereço. Abra o Habblaud em http://localhost.": "Le navigateur a refusé la passkey à cette adresse. Ouvrez Habblaud sur http://localhost.",
+  "A passkey falhou ({0}). Aprove no terminal.": "La passkey a échoué ({0}). Approuvez dans le terminal.",
+  "Nenhuma passkey respondeu. Aprove no terminal.": "Aucune passkey n'a répondu. Approuvez dans le terminal.",
+  "Aprovar {0} com Touch ID": "Approuver {0} avec Touch ID",
+  "Gate humano: confirme com a sua digital (passkey do Owner). Aqui ou no terminal, vale a primeira resposta.": "Gate humain : confirmez avec votre empreinte (passkey de l'Owner). Ici ou dans le terminal, la première réponse l'emporte.",
+  "🔏 Gate humano da fábrica Faber{0}: aprovar pede a sua digital.": "🔏 Gate humain de l'usine Faber{0} : approuver demande votre empreinte.",
+  "Confirme com o Touch ID…": "Confirmez avec Touch ID…",
+  "gate humano do Faber: aprovar pelo escritório só com a passkey do Owner (Touch ID)": "gate humain Faber : approuver depuis le bureau exige la passkey de l'Owner (Touch ID)",
+  "a passkey não confirmou a aprovação (desafio vencido ou assinatura inválida). Tente de novo ou responda no terminal": "la passkey n'a pas confirmé l'approbation (défi expiré ou signature invalide). Réessayez ou répondez dans le terminal",
+  "este pedido não é um gate humano do Faber": "cette demande n'est pas un gate humain Faber",
+  "nenhuma passkey do Owner cadastrada: rode npm run owner:passkey add no seu terminal": "aucune passkey de l'Owner enregistrée : lancez npm run owner:passkey add dans votre terminal",
+  "Aprovação de gate humano recusada ({0}): {1}": "Approbation de gate humain refusée ({0}) : {1}",
+  "Gate {0}{1} aprovado pelo escritório com a passkey \"{2}\".": "Gate {0}{1} approuvé depuis le bureau avec la passkey « {2} ».",
+  "Registro da aprovação do gate falhou: {0}": "Échec de l'enregistrement de l'approbation du gate : {0}",
+  "{0} aprovado no Habblaud com a passkey do Owner": "{0} approuvé dans Habblaud avec la passkey de l'Owner",
 };

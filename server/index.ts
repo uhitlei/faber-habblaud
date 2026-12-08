@@ -3,6 +3,7 @@
 //   npm run dev    -> tsx server/index.ts --dev (Vite em middleware mode, HMR no mesmo servidor)
 //   npm start      -> node dist/server/index.js (serve dist/client)
 import http from 'node:http';
+import { appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { codexDirsRefused, isDefaultDir } from './accounts/detect';
 import { AccountsService } from './accounts/service';
@@ -28,6 +29,8 @@ import { openMainAgent, SessionHistory } from './sources/history';
 import { HistorySet, SourceSet } from './sources/source';
 import { createPermissionRoutes } from './permissions/http';
 import { PermissionRegistry } from './permissions/registry';
+import { OwnerKeys, ownerKeysPath } from './owner/store';
+import { localhostOrigin } from './owner/webauthn';
 import { codexAccountOf } from './codex/http';
 import { createCodexQueueRunner, findCodexBin } from './messages/codex';
 import { createMessageRoutes } from './messages/http';
@@ -173,6 +176,9 @@ const timelineDir = join(config.dataDir, TIMELINE_DIR);
 const timeline = config.timeline ? new TimelineRecorder({ dir: timelineDir }) : undefined;
 if (timeline) hub.onSnapshot((snap) => timeline.ingest(snap));
 // Responder pelo escritório (hook PermissionRequest): age sobre as sessões, então segue a mesma trava.
+// Gates humanos do Faber pelo escritório: só com a passkey do Owner (Touch ID), cadastrada no seu terminal com
+// npm run owner:passkey add. Fora do Docker (o cadastro e a página precisam ser http://localhost deste computador).
+const ownerKeys = config.inDocker ? undefined : new OwnerKeys(ownerKeysPath(config.dataDir));
 const permissions = config.terminal
   ? new PermissionRegistry({
       office,
@@ -184,6 +190,11 @@ const permissions = config.terminal
       codexAccount: (account, codexHome) => codexAccountOf(accounts.entriesOf('codex'), account, codexHome),
       demoDecide: (id, d) => office.decideDemoPermission(id, d),
       demoDetail: (id) => office.demoPermission(id),
+      owner: ownerKeys && {
+        keys: () => ownerKeys.list(),
+        origin: localhostOrigin(config.port),
+        audit: (entry) => appendFileSync(join(config.dataDir, 'owner-audit.log'), `${JSON.stringify(entry)}\n`, { mode: 0o600 }),
+      },
     })
   : undefined;
 late.permissions = permissions;

@@ -5,7 +5,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { OfficeSnapshot, PermissionRequestInfo } from '../../shared/types';
 import { setQuiet } from '../log';
 import { hookJson, MAIN, request, servePermissions, type PermissionServer } from '../test/permission-server';
+import { fakeAuthenticator } from '../test/passkey';
 import { waitMs } from './http';
+import type { OwnerAuditEntry } from './registry';
 
 setQuiet(true);
 
@@ -208,5 +210,41 @@ describe('rotas', () => {
     expect(waitMs(new URL('http://x/?timeout=0.001'))).toBe(50);
     expect(waitMs(new URL('http://x/'))).toBe(25_000);
     expect(waitMs(new URL('http://x/?timeout=abc'))).toBe(25_000);
+  });
+});
+
+describe('gate humano do Faber com a passkey do Owner', () => {
+  const GATE = { command: 'bash faber/scripts/gate-set.sh TASK-42 G8 approved' };
+
+  it('sem passkey: o gate nem entra; o desafio de um pedido comum: 400 not-owner', async () => {
+    srv = await servePermissions({ registry: { owner: { keys: () => [], origin: () => true } } });
+    expect((await register(srv, { tool_input: GATE })).json).toEqual({ skip: 'owner-only' });
+    const { id } = (await register(srv)).json as { id: string };
+    expect((await request(srv.base, `/api/permissions/${id}/owner-challenge`, { method: 'POST', body: {} })).status).toBe(400);
+    expect((await request(srv.base, '/api/permissions/nada/owner-challenge', { method: 'POST', body: {} })).status).toBe(404);
+    expect((await request(srv.base, `/api/permissions/${id}/owner-challenge`)).status).toBe(405);
+  });
+
+  it('com passkey: aprovar sem a digital ou com prova errada dá 403; com a assinatura do desafio, o hook recebe allow', async () => {
+    const a = fakeAuthenticator('MacBook');
+    const audit: OwnerAuditEntry[] = [];
+    srv = await servePermissions({ registry: { owner: { keys: () => [a.key], origin: (o) => o === 'http://localhost:4747', audit: (e) => audit.push(e) } } });
+    const reg = await register(srv, { tool_input: GATE });
+    expect(reg).toMatchObject({ status: 201, json: { owner: 'passkey' } });
+    const { id } = reg.json as { id: string };
+    const snap = (await request(srv.base, '/api/snapshot')).json as OfficeSnapshot;
+    expect(snap.agents.find((x) => x.id === MAIN)!.permission).toMatchObject({ owner: { gate: 'G8', task: 'TASK-42' } });
+    const decide = (body: unknown) => request(srv!.base, `/api/permissions/${id}/decision`, { method: 'POST', body });
+    expect((await decide({ behavior: 'allow' })).status).toBe(403);
+    const ch = await request(srv.base, `/api/permissions/${id}/owner-challenge`, { method: 'POST', body: {} });
+    expect(ch).toMatchObject({ status: 200, json: { rpId: 'localhost', credentials: [a.key.id] } });
+    const { challenge } = ch.json as { challenge: string };
+    expect((await decide({ behavior: 'allow', owner: a.assert(challenge, { origin: 'http://127.0.0.1:4747' }) })).status).toBe(403);
+    expect((await decide({ behavior: 'allow', owner: { credentialId: 1 } })).status).toBe(400);
+    const waiting = request(srv.base, `/api/permissions/${id}/wait?timeout=20`);
+    const fresh = ((await request(srv.base, `/api/permissions/${id}/owner-challenge`, { method: 'POST', body: {} })).json as { challenge: string }).challenge;
+    expect(await decide({ behavior: 'allow', owner: a.assert(fresh) })).toMatchObject({ status: 200, json: { ok: true } });
+    expect((await waiting).json).toEqual({ status: 'decided', behavior: 'allow' });
+    expect(audit).toHaveLength(1);
   });
 });

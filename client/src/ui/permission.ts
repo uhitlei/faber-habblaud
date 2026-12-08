@@ -13,6 +13,7 @@ import type { UiContext } from './context';
 import { h, KeyedList, setAttr, setHidden, setText, setTitle } from './dom';
 import { formatClock, formatDuration } from './format';
 import { ICONS } from './icons';
+import { passkeyBlocker, signWithPasskey } from './passkey';
 import { diffLineKind, moreLabel, previewText, showToolInput, splitToolTitle } from './terminal';
 import { tr } from '../../../shared/i18n';
 
@@ -222,6 +223,9 @@ export class PermissionCard {
   private askId = '';
   private askRefs: AskRefs[] = [];
   private answerBtn: HTMLButtonElement;
+  /** Gate humano do Faber: aprovar só com a passkey do Owner (aviso e o que impede, se for o caso). */
+  private ownerNote: HTMLElement;
+  private current: PermissionRequestInfo | undefined;
 
   constructor(private ctx: UiContext) {
     this.icon = h('span', { class: 'ui-perm__icon', attrs: { 'aria-hidden': 'true' } });
@@ -234,7 +238,12 @@ export class PermissionCard {
     this.queue = h('p', { class: 'ui-perm__queue', hidden: true });
     this.remote = h('p', { class: 'ui-perm__note', hidden: true, text: tr('Para responder por aqui, abra o Habblaud por http://localhost (ou 127.0.0.1). Por enquanto, responda no terminal.') });
 
-    this.approveBtn = h('button', { class: 'ui-btn ui-perm__btn ui-perm__btn--allow', type: 'button', on: { click: () => this.send({ behavior: 'allow' }) } }, tr('✓ Aprovar'));
+    this.ownerNote = h('p', { class: 'ui-perm__note ui-perm__owner', hidden: true });
+    this.approveBtn = h(
+      'button',
+      { class: 'ui-btn ui-perm__btn ui-perm__btn--allow', type: 'button', on: { click: () => (this.current?.owner ? void this.approveOwner() : void this.send({ behavior: 'allow' })) } },
+      tr('✓ Aprovar'),
+    );
     this.answerBtn = h('button', { class: 'ui-btn ui-perm__btn ui-perm__btn--allow', type: 'button', hidden: true, on: { click: () => this.sendAnswer() } }, tr('✓ Responder'));
     this.askForm = h('form', { class: 'ui-perm-ask', hidden: true, attrs: { 'aria-label': tr('Perguntas do agente') } });
     this.askForm.addEventListener('submit', (e) => {
@@ -296,6 +305,7 @@ export class PermissionCard {
       this.tool,
       this.preview,
       this.askForm,
+      this.ownerNote,
       this.note,
       this.queue,
       this.remote,
@@ -323,6 +333,7 @@ export class PermissionCard {
       return;
     }
     if (p.id !== this.id || agent.id !== this.agentId) this.reset(p.id, agent.id);
+    this.current = p;
     setHidden(this.el, false);
     const now = this.ctx.now();
     const opts = (this.opts = permissionOptions(p, agent));
@@ -377,6 +388,17 @@ export class PermissionCard {
     setHidden(this.approveBtn, ask);
     setHidden(this.answerBtn, !ask);
     for (const b of [this.approveBtn, this.denyBtn, this.terminalBtn]) b.disabled = busy;
+    // Gate humano do Faber: o botão pede a digital; sem passkey possível nesta página, só o terminal aprova.
+    const owner = p.owner;
+    const blocker = owner && this.isLocal() ? passkeyBlocker() : undefined;
+    setText(this.approveBtn, owner ? tr('Aprovar {0} com Touch ID', [owner.gate]) : tr('✓ Aprovar'));
+    setTitle(this.approveBtn, owner ? tr('Gate humano: confirme com a sua digital (passkey do Owner). Aqui ou no terminal, vale a primeira resposta.') : '');
+    if (blocker) this.approveBtn.disabled = true;
+    setHidden(this.ownerNote, !owner);
+    setText(
+      this.ownerNote,
+      owner ? [tr('🔏 Gate humano da fábrica Faber{0}: aprovar pede a sua digital.', [owner.task ? ` (${owner.task} · ${owner.gate})` : ` (${owner.gate})`]), blocker ?? ''].filter(Boolean).join(' ') : '',
+    );
     for (const el of this.askForm.querySelectorAll('input')) el.disabled = busy;
     if (ask) this.syncAnswer();
     setTitle(this.denyBtn, ask ? tr('Não responder: o agente segue sem a resposta (com o motivo, se você escrever um)') : codex ? tr('Recusar com um motivo (o Codex pede um)') : '');
@@ -479,6 +501,40 @@ export class PermissionCard {
       this.ctx.announce(`${done}: ${this.ctx.agent(this.agentId)?.name ?? tr('agente')}.`);
     }
     this.ctx.invalidate();
+  }
+
+  /** Gate humano: desafio do servidor, digital no navegador e a aprovação com a assinatura. */
+  private async approveOwner(): Promise<void> {
+    const id = this.id;
+    if (!id || this.isBusy()) return;
+    this.phase = 'sending';
+    this.status.classList.remove('is-error');
+    setText(this.status, tr('Confirme com o Touch ID…'));
+    this.ctx.invalidate();
+    const fail = (msg: string) => {
+      if (this.id !== id) return;
+      this.phase = 'idle';
+      this.status.classList.add('is-error');
+      setText(this.status, msg);
+      this.ctx.invalidate();
+    };
+    let challenge;
+    try {
+      challenge = await this.ctx.store.ownerChallenge(id);
+    } catch {
+      return fail(tr('Não foi possível falar com o Habblaud. Responda no terminal.'));
+    }
+    if (this.id !== id) return;
+    if (typeof challenge === 'string') return fail(challenge);
+    let owner;
+    try {
+      owner = await signWithPasskey(challenge);
+    } catch (err) {
+      return fail(err instanceof Error ? err.message : String(err));
+    }
+    if (this.id !== id) return;
+    this.phase = 'idle';
+    await this.send({ behavior: 'allow', owner });
   }
 
   /** Esta página pode responder (porta local, ou remota com permissions liberado; ou o modo mock). */

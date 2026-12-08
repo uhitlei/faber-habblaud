@@ -63,25 +63,42 @@ export function parseOptions(argv, env = process.env) {
   };
 }
 
-// Fábrica Faber (https://github.com/uhitlei/faber): aprovar um gate humano (G1/G6/G8) com o gate-set e liberar a
-// edição de workflows com o workflow-unlock são decisões do Owner, e o Faber faz delas um diálogo de permissão de
-// propósito (h1-bash-guard.sh, regras 8 e 9): confirmar o diálogo É a aprovação. Esses pedidos nunca vão ao
-// Habblaud (nem pelo celular): o hook sai sem decidir e vale só o terminal. Mesma regra em shared/faber.ts
-// (isFaberOwnerCommand), que o servidor também aplica; aqui fica duplicada porque o plugin não importa nada fora
-// de node:*.
+// Fábrica Faber (https://github.com/uhitlei/faber): aprovar um gate humano (G1/G6/G8) com o gate-set, liberar a
+// edição de workflows com o workflow-unlock e cadastrar a passkey do Owner são decisões do Owner, e o Faber faz delas
+// um diálogo de permissão de propósito (h1-bash-guard.sh, regras 8 a 10): confirmar o diálogo É a decisão.
+// - gate humano (um gate-set sozinho, sem nada encadeado): vai ao Habblaud, que só o aprova com a passkey do Owner
+//   (Touch ID). O hook confere que o servidor sabe disso (`owner: "passkey"` no registro); senão sai sem decidir;
+// - o resto: nunca vai ao Habblaud (nem pelo celular), vale só o terminal.
+// Mesma regra em shared/faber.ts (faberOwnerKind), que o servidor também aplica; aqui fica duplicada porque o plugin
+// não importa nada fora de node:*.
 const FABER_GATE_SET = /\bgate-set(\.sh)?\b/;
-const FABER_HUMAN_GATE = /\bG(1|6|8)\b/;
+const FABER_HUMAN_GATE = /\bG(1|6|8)\b/g;
 const FABER_APPROVED = /\bapproved\b/;
 const FABER_UNLOCK = /\bworkflow-unlock(\.sh)?\b/;
 const FABER_REVOKE = /--revoke\b/;
+const FABER_PASSKEY = /\bowner[-:]passkey\b|\bowner-passkeys\.json\b/;
+const FABER_COMPOUND = /[;&|<>`\n\r]|\$\(/;
+const FABER_TASK = /\bTASK-\d{1,9}\b/;
 
-/** O comando é uma decisão do Owner na fábrica Faber (gate humano aprovado, workflow-unlock)? */
-export function isFaberOwnerCommand(toolInput) {
+/** Decisão do Owner no comando: {kind: "gate", gate, task?}, {kind: "terminal"} ou undefined. */
+export function faberOwnerKind(toolInput) {
   const c = toolInput?.command;
   const cmd = typeof c === 'string' ? c : Array.isArray(c) ? c.filter((x) => typeof x === 'string').join(' ') : '';
-  if (!cmd) return false;
-  if (FABER_GATE_SET.test(cmd) && FABER_HUMAN_GATE.test(cmd) && FABER_APPROVED.test(cmd)) return true;
-  return FABER_UNLOCK.test(cmd) && !FABER_REVOKE.test(cmd);
+  if (!cmd) return undefined;
+  if (FABER_PASSKEY.test(cmd)) return { kind: 'terminal' };
+  const gates = new Set(cmd.match(FABER_HUMAN_GATE) ?? []);
+  if (FABER_GATE_SET.test(cmd) && gates.size && FABER_APPROVED.test(cmd)) {
+    if (gates.size > 1 || FABER_COMPOUND.test(cmd) || FABER_UNLOCK.test(cmd)) return { kind: 'terminal' };
+    const task = FABER_TASK.exec(cmd)?.[0];
+    return { kind: 'gate', gate: [...gates][0], ...(task ? { task } : {}) };
+  }
+  if (FABER_UNLOCK.test(cmd) && !FABER_REVOKE.test(cmd)) return { kind: 'terminal' };
+  return undefined;
+}
+
+/** O comando é uma decisão do Owner na fábrica Faber? */
+export function isFaberOwnerCommand(toolInput) {
+  return faberOwnerKind(toolInput) !== undefined;
 }
 
 /** Corta textos longos dos argumentos (conteúdo de um Write enorme, por exemplo). */
@@ -231,8 +248,9 @@ export async function run(argv = process.argv.slice(2), env = process.env, stdin
     }
     if (!input || typeof input !== 'object' || typeof input.session_id !== 'string' || typeof input.tool_name !== 'string') return undefined;
     if (input.hook_event_name !== undefined && input.hook_event_name !== 'PermissionRequest') return undefined;
-    if (isFaberOwnerCommand(input.tool_input)) {
-      debug('decisão do Owner na fábrica Faber (gate humano ou workflow-unlock): só no terminal');
+    const owner = faberOwnerKind(input.tool_input);
+    if (owner?.kind === 'terminal') {
+      debug('decisão do Owner na fábrica Faber (workflow-unlock, passkey ou gate-set com mais coisa junto): só no terminal');
       return undefined;
     }
 
@@ -241,6 +259,11 @@ export async function run(argv = process.argv.slice(2), env = process.env, stdin
     const reg = await call(base, 'POST', '/api/permissions', requestBody(input, opts.timeoutMs), REGISTER_TIMEOUT_MS);
     if (!reg || reg.status !== 201 || typeof reg.json?.id !== 'string') {
       debug(`sem desvio (${reg ? `${reg.status} ${JSON.stringify(reg.json ?? null)}` : 'Habblaud fora do ar'})`);
+      return undefined;
+    }
+    // Gate humano: só espera se o servidor disse que exige a passkey (um Habblaud antigo aprovaria com um clique).
+    if (owner && reg.json.owner !== 'passkey') {
+      debug('gate humano do Faber e o Habblaud não exige a passkey: só no terminal');
       return undefined;
     }
     const id = encodeURIComponent(reg.json.id);
@@ -256,6 +279,8 @@ export async function run(argv = process.argv.slice(2), env = process.env, stdin
       const status = r.json?.status;
       if (status === 'pending') continue;
       debug(`resposta: ${JSON.stringify(r.json)}`);
+      // Gate humano: nunca "sempre permitir" (cada gate é uma decisão).
+      if (owner && r.json?.suggestion !== undefined) return undefined;
       return decisionOutput(r.json, input);
     }
   } catch (err) {
