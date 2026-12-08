@@ -6388,6 +6388,14 @@ html.is-replay #world {
   color: rgba(255, 226, 181, 0.82);
 }
 
+.ui-perm__owner {
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(217, 119, 87, 0.14);
+  border: 1px solid rgba(217, 119, 87, 0.4);
+  color: rgba(255, 232, 214, 0.95);
+}
+
 .ui-perm__actions {
   display: flex;
   flex-wrap: wrap;

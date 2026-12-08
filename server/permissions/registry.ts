@@ -15,11 +15,13 @@
 // conta no corpo). Diferenças: o agente casa pelo thread (agent_id ?? session_id) entre os agentes do Codex; sem
 // sugestões nem perguntas; recusar só com motivo (sem interromper); sem a busca da resposta no transcript (no Codex o
 // terminal só pede a aprovação depois que o hook termina, então ela nunca é respondida lá enquanto ele espera).
-import { isFaberOwnerCommand } from '../../shared/faber';
+import { faberOwnerKind } from '../../shared/faber';
 import { randomBytes } from 'node:crypto';
 import { describeTool, maskSecrets, truncate } from '../../shared/activity';
 import { ANSWER_OTHER_MAX, answerSummary, ASK_TOOL, checkAnswers } from '../../shared/answers';
-import type { Activity, AgentInfo, PermissionAnswer, PermissionDecision, PermissionRequestInfo, PermissionSuggestionInfo } from '../../shared/types';
+import type { Activity, AgentInfo, OwnerChallenge, OwnerProof, PermissionAnswer, PermissionDecision, PermissionRequestInfo, PermissionSuggestionInfo } from '../../shared/types';
+import type { OwnerKey } from '../owner/store';
+import { b64url, OWNER_RP_ID, verifyAssertion, WebAuthnError } from '../owner/webauthn';
 import { errMsg, log } from '../log';
 import { toolView } from '../sources/terminal';
 import { codexToolView } from './codex';
@@ -56,6 +58,9 @@ const MAX_MESSAGE = 1_000;
 const RULE_MAX = 160;
 /** Respostas numa decisão `answer` (o AskUserQuestion faz até 4 perguntas). */
 const MAX_ANSWERS = 4;
+/** Validade do desafio da passkey do Owner (o navegador espera a digital até este tempo). */
+export const OWNER_CHALLENGE_MS = 120_000;
+const PROOF_FIELD_MAX = 16_384;
 
 /** O que o registro usa do Office (interface mínima: facilita os testes). */
 export interface OfficeLike {
@@ -84,6 +89,16 @@ export interface RegistryOptions {
   demoDecide?: (id: string, d: PermissionDecision) => boolean;
   /** Detalhe de um pedido fictício do demo (o snapshot já o traz). */
   demoDetail?: (id: string) => PermissionRequestInfo | undefined;
+  /**
+   * Gates humanos do Faber pelo escritório (server/owner/): as passkeys do Owner e a origem aceita (a página em
+   * http://localhost:<porta>). Sem passkey cadastrada, os gates humanos ficam só no terminal.
+   */
+  owner?: {
+    keys: () => OwnerKey[];
+    origin: (origin: string) => boolean;
+    /** Aprovação conferida (registro em <dataDir>/owner-audit.log). */
+    audit?: (entry: OwnerAuditEntry) => void;
+  };
   now?: () => number;
   /** Intervalo do relógio interno (start). */
   tickMs?: number;
@@ -93,7 +108,20 @@ export interface RegistryOptions {
 }
 
 export type SkipReason = 'no-viewers' | 'unknown-session' | 'unsupported-tool' | 'too-many' | 'owner-only';
-export type RegisterResult = { id: string; expiresAt: number } | { skip: SkipReason };
+/** `owner: "passkey"`: gate humano do Faber, que este servidor só aprova com a passkey (o hook confere antes de esperar). */
+export type RegisterResult = { id: string; expiresAt: number; owner?: 'passkey' } | { skip: SkipReason };
+
+/** Uma aprovação de gate humano feita pelo escritório. */
+export interface OwnerAuditEntry {
+  at: number;
+  gate: string;
+  task?: string;
+  title: string;
+  agentId: string;
+  sessionId: string;
+  /** Nome da passkey usada. */
+  key: string;
+}
 export type ReleaseReason = 'terminal' | 'answered' | 'expired' | 'orphan' | 'gone' | 'unwatched' | 'shutdown';
 
 /**
@@ -111,7 +139,10 @@ export type WaitResult =
  * se responde com `answer`, e só ela) ou respostas que não batem com as perguntas; unsupported = o Codex não aceita
  * (interromper ou "sempre permitir").
  */
-export type DecideResult = 'ok' | 'not-found' | 'conflict' | 'invalid' | 'invalid-answer' | 'unsupported';
+export type DecideResult = 'ok' | 'not-found' | 'conflict' | 'invalid' | 'invalid-answer' | 'unsupported' | 'owner-required' | 'owner-invalid';
+
+/** Desafio da passkey: o desafio, ou por que não há (pedido desconhecido, que não é gate humano, sem passkey). */
+export type ChallengeResult = OwnerChallenge | 'not-found' | 'not-owner' | 'no-keys';
 
 /** Erro de validação do corpo vindo do hook (vira 400). */
 export class InvalidRequest extends Error {}
@@ -135,6 +166,8 @@ interface Pending {
   codex?: boolean;
   /** Pergunta (AskUserQuestion): o formato de `tool_input.questions`, por posição (undefined = entrada inválida). */
   askFormat?: Array<AskFormat | undefined>;
+  /** Gate humano do Faber: aprovar só com a passkey; o desafio em aberto (uso único). */
+  owner?: { gate: string; task?: string; challenge?: { value: Buffer; exp: number } };
   agentId: string;
   sessionId: string;
   /** agent_id do hook (pedido de subagente). */
@@ -340,6 +373,13 @@ export function parseDecision(raw: unknown): PermissionDecision | undefined {
     if (typeof r.suggestion !== 'number' || !Number.isInteger(r.suggestion) || r.suggestion < 0) return undefined;
     d.suggestion = r.suggestion;
   }
+  if (r.behavior === 'allow' && r.owner !== undefined) {
+    const o = rec(r.owner);
+    const field = (k: string) => (typeof o?.[k] === 'string' && (o[k] as string).length > 0 && (o[k] as string).length <= PROOF_FIELD_MAX ? (o[k] as string) : undefined);
+    const proof = { credentialId: field('credentialId'), clientDataJSON: field('clientDataJSON'), authenticatorData: field('authenticatorData'), signature: field('signature') };
+    if (!proof.credentialId || !proof.clientDataJSON || !proof.authenticatorData || !proof.signature) return undefined;
+    d.owner = proof as OwnerProof;
+  }
   return d;
 }
 
@@ -390,12 +430,14 @@ export class PermissionRegistry {
   /**
    * Registra um pedido vindo do hook. `{skip}` = não desviar (o hook sai na hora e o terminal segue):
    * pergunta que o escritório não consegue mostrar inteira, ninguém olhando, sessão desconhecida, pedidos
-   * demais ou decisão do Owner na fábrica Faber (gate humano, workflow-unlock: só no terminal, ver
-   * shared/faber.ts). Corpo inválido: lança InvalidRequest.
+   * demais ou decisão do Owner na fábrica Faber que fica só no terminal (workflow-unlock, cadastro da passkey,
+   * gate-set com mais coisa junto, ou gate humano sem passkey cadastrada; ver shared/faber.ts). Gate humano com
+   * passkey: entra, mas só se aprova com ela (`owner: "passkey"` na resposta). Corpo inválido: lança InvalidRequest.
    */
   register(raw: unknown): RegisterResult {
     const req = parseHookInput(raw);
-    if (isFaberOwnerCommand(req.input.command)) return { skip: 'owner-only' };
+    const owner = faberOwnerKind(req.input.command);
+    if (owner?.kind === 'terminal' || (owner?.kind === 'gate' && !this.opts.owner?.keys().length)) return { skip: 'owner-only' };
     const codex = req.provider === 'codex';
     const desc = codex ? codexToolView(req.tool, req.input, req.cwd) : describeTool(req.tool, req.input);
     const questions = 'questions' in desc ? desc.questions : undefined;
@@ -418,9 +460,11 @@ export class PermissionRegistry {
     if (view.input) info.input = view.input;
     if (view.inputKind) info.inputKind = view.inputKind;
     if (target.subagent) info.subagent = target.subagent;
-    const suggestions = pickSuggestions(req.suggestions);
+    // Gate humano: nunca "sempre permitir" (cada gate é uma decisão).
+    const suggestions = owner ? [] : pickSuggestions(req.suggestions);
     if (suggestions.length) info.suggestions = suggestions;
     if (ask) info.questions = questions;
+    if (owner?.kind === 'gate') info.owner = { gate: owner.gate, ...(owner.task ? { task: owner.task } : {}) };
 
     const p: Pending = {
       info,
@@ -434,6 +478,7 @@ export class PermissionRegistry {
     if (codex) p.codex = true;
     if (req.agentId) p.hookAgentId = req.agentId;
     if (ask) p.askFormat = askFormat(req.input.questions);
+    if (info.owner) p.owner = { ...info.owner };
     this.pending.set(id, p);
 
     const by = target.subagent ? tr(' (subagente {0})', [target.subagent]) : '';
@@ -447,7 +492,36 @@ export class PermissionRegistry {
       this.opts.office.noticePermission(target.id, `${desc.text}${by}`);
     }
     this.opts.office.markDirty();
-    return { id, expiresAt: info.expiresAt + EXPIRY_GRACE_MS };
+    return { id, expiresAt: info.expiresAt + EXPIRY_GRACE_MS, ...(p.owner ? { owner: 'passkey' as const } : {}) };
+  }
+
+  /** Desafio novo (uso único, OWNER_CHALLENGE_MS) para aprovar um gate humano com a passkey; troca o anterior. */
+  ownerChallenge(id: string): ChallengeResult {
+    const p = this.pending.get(id);
+    if (!p || p.outcome) return 'not-found';
+    if (!p.owner) return 'not-owner';
+    const keys = this.opts.owner?.keys() ?? [];
+    if (!keys.length) return 'no-keys';
+    const value = randomBytes(32);
+    p.owner.challenge = { value, exp: this.now() + OWNER_CHALLENGE_MS };
+    return { challenge: b64url(value), rpId: OWNER_RP_ID, credentials: keys.map((k) => k.id), timeoutMs: OWNER_CHALLENGE_MS };
+  }
+
+  /** Confere a assinatura da passkey contra o desafio em aberto (gasto aqui, dê certo ou não). */
+  private checkOwner(p: Pending, proof: OwnerProof | undefined): { key: OwnerKey } | 'owner-required' | 'owner-invalid' {
+    if (!proof) return 'owner-required';
+    const c = p.owner?.challenge;
+    if (p.owner) delete p.owner.challenge;
+    if (!c || this.now() > c.exp) return 'owner-invalid';
+    const key = this.opts.owner?.keys().find((k) => k.id === proof.credentialId);
+    if (!key || !this.opts.owner) return 'owner-invalid';
+    try {
+      verifyAssertion(proof, key, { challenge: c.value, origin: this.opts.owner.origin });
+      return { key };
+    } catch (err) {
+      log.warn(tr('Aprovação de gate humano recusada ({0}): {1}', [p.info.title, err instanceof WebAuthnError ? err.message : errMsg(err)]));
+      return 'owner-invalid';
+    }
   }
 
   /** Detalhe completo de um pedido em aberto (com os argumentos), ou undefined. */
@@ -519,12 +593,31 @@ export class PermissionRegistry {
     }
     if (wrongKind(p.info, d)) return 'invalid-answer';
     if (d.behavior === 'answer') return this.answer(p, d.answers);
+    let ownerKey: OwnerKey | undefined;
+    if (p.owner && d.behavior === 'allow') {
+      if (d.suggestion !== undefined) return 'invalid';
+      const r = this.checkOwner(p, d.owner);
+      if (typeof r === 'string') return r;
+      ownerKey = r.key;
+    }
     const outcome: WaitResult = { status: 'decided', behavior: d.behavior };
     if (d.message) outcome.message = d.message;
     if (d.interrupt) outcome.interrupt = true;
     if (d.suggestion !== undefined) outcome.suggestion = d.suggestion;
     this.resolve(p, outcome);
     const now = this.now();
+    if (ownerKey && p.owner) {
+      const entry: OwnerAuditEntry = { at: now, gate: p.owner.gate, title: p.info.title, agentId: p.agentId, sessionId: p.sessionId, key: ownerKey.name, ...(p.owner.task ? { task: p.owner.task } : {}) };
+      log.info(tr('Gate {0}{1} aprovado pelo escritório com a passkey "{2}".', [entry.gate, entry.task ? ` (${entry.task})` : '', entry.key]));
+      try {
+        this.opts.owner?.audit?.(entry);
+      } catch (err) {
+        log.warn(tr('Registro da aprovação do gate falhou: {0}', [errMsg(err)]));
+      }
+      const text = tr('{0} aprovado no Habblaud com a passkey do Owner', [p.owner.gate]);
+      this.opts.office.addActivity(p.agentId, { id: `${p.agentId}#perm-ok:${id}`, at: now, kind: 'other', icon: '🔏', text, detail: `${p.info.title} · ${ownerKey.name}`, tool: 'PermissionRequest' }, false);
+      return 'ok';
+    }
     const act: Activity =
       d.behavior === 'allow'
         ? { id: `${p.agentId}#perm-ok:${id}`, at: now, kind: 'other', icon: '✅', text: d.suggestion !== undefined ? tr('Aprovado no Habblaud (sempre permitir)') : tr('Aprovado no Habblaud'), detail: p.info.title, tool: 'PermissionRequest' }

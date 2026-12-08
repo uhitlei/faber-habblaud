@@ -5,13 +5,14 @@
 //                                                   (o hook do Codex manda também provider: "codex", account e codexHome)
 //   GET  /api/permissions/:id/wait        (hook)    long-poll: {status: pending | decided | released}
 //   GET  /api/permissions/:id             (página)  detalhe com os argumentos (comando, diff...)
-//   POST /api/permissions/:id/decision    (página)  {behavior: allow | deny | terminal | answer, message?, answers?, ...}
+//   POST /api/permissions/:id/decision    (página)  {behavior: allow | deny | terminal | answer, message?, answers?, owner?, ...}
+//   POST /api/permissions/:id/owner-challenge (página) gate humano do Faber: desafio da passkey do Owner (Touch ID)
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { HttpError, readJson, sendJson } from '../http/app';
 import { InvalidRequest, parseDecision, WAIT_MAX_MS, type PermissionRegistry } from './registry';
 import { tr } from '../../shared/i18n';
 
-const ITEM = /^\/api\/permissions\/([^/]+)(?:\/(wait|decision))?$/;
+const ITEM = /^\/api\/permissions\/([^/]+)(?:\/(wait|decision|owner-challenge))?$/;
 
 function methodNotAllowed(res: ServerResponse, allow: string): void {
   res.setHeader('Allow', allow);
@@ -74,7 +75,19 @@ export function createPermissionRoutes(registry: PermissionRegistry): (req: Inco
         return sendJson(res, 400, { error: tr('resposta que não serve para este pedido: pergunta se responde com "answer" (cada pergunta uma vez, com as opções dela); os outros pedidos, com "allow" ou "deny"') });
       case 'unsupported':
         return sendJson(res, 400, { error: tr('o Codex não aceita interromper nem "sempre permitir" pelo Habblaud: aprove, recuse (com um motivo, se quiser) ou responda no terminal') });
+      case 'owner-required':
+        return sendJson(res, 403, { error: tr('gate humano do Faber: aprovar pelo escritório só com a passkey do Owner (Touch ID)') });
+      case 'owner-invalid':
+        return sendJson(res, 403, { error: tr('a passkey não confirmou a aprovação (desafio vencido ou assinatura inválida). Tente de novo ou responda no terminal') });
     }
+  };
+
+  const challenge = (res: ServerResponse, id: string) => {
+    const r = registry.ownerChallenge(id);
+    if (r === 'not-found') return sendJson(res, 404, { error: tr('pedido desconhecido: já foi respondido, expirou ou foi respondido no terminal') });
+    if (r === 'not-owner') return sendJson(res, 400, { error: tr('este pedido não é um gate humano do Faber') });
+    if (r === 'no-keys') return sendJson(res, 409, { error: tr('nenhuma passkey do Owner cadastrada: rode npm run owner:passkey add no seu terminal') });
+    sendJson(res, 200, r);
   };
 
   return (req, res, path) => {
@@ -95,6 +108,10 @@ export function createPermissionRoutes(registry: PermissionRegistry): (req: Inco
     if (m[2] === 'wait') {
       if (method !== 'GET') return methodNotAllowed(res, 'GET');
       return wait(req, res, id);
+    }
+    if (m[2] === 'owner-challenge') {
+      if (method !== 'POST') return methodNotAllowed(res, 'POST');
+      return challenge(res, id);
     }
     if (m[2] === 'decision') {
       if (method !== 'POST') return methodNotAllowed(res, 'POST');

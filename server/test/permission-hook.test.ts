@@ -8,7 +8,8 @@ import { createServer } from 'node:net';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { isFaberOwnerCommand as sharedOwner } from '../../shared/faber';
+import { faberOwnerKind as sharedKind, isFaberOwnerCommand as sharedOwner } from '../../shared/faber';
+import { fakeAuthenticator } from './passkey';
 import { setQuiet } from '../log';
 import { hookJson, MAIN, servePermissions, type PermissionServer } from './permission-server';
 
@@ -23,8 +24,9 @@ interface HookModule {
   trimInput(v: unknown, max?: number): unknown;
   decisionOutput(result: unknown, input: unknown): unknown;
   isFaberOwnerCommand(toolInput: unknown): boolean;
+  faberOwnerKind(toolInput: unknown): { kind: 'gate'; gate: string; task?: string } | { kind: 'terminal' } | undefined;
 }
-const { decisionOutput, isFaberOwnerCommand, parseOptions, requestBody, trimInput } = (await import(pathToFileURL(HOOK).href)) as HookModule;
+const { decisionOutput, faberOwnerKind, isFaberOwnerCommand, parseOptions, requestBody, trimInput } = (await import(pathToFileURL(HOOK).href)) as HookModule;
 
 /**
  * tool_input de um AskUserQuestion. Os textos que voltam em `answers` são os ORIGINAIS (o escritório só vê os
@@ -287,11 +289,47 @@ describe('permission-hook.mjs: decisões do Owner na fábrica Faber', () => {
     [undefined, false],
     [42, false],
   ];
+  // Qual decisão do Owner: gate sozinho (aprovável com a passkey no escritório) ou só no terminal.
+  const KINDS: [unknown, ReturnType<HookModule['faberOwnerKind']>][] = [
+    ['bash faber/scripts/gate-set.sh TASK-42 G6 approved --by owner', { kind: 'gate', gate: 'G6', task: 'TASK-42' }],
+    ['gate-set G1 approved', { kind: 'gate', gate: 'G1' }],
+    [['bash', 'faber/scripts/gate-set.sh', 'TASK-9', 'G8', 'approved'], { kind: 'gate', gate: 'G8', task: 'TASK-9' }],
+    ['faber/scripts/gate-set.sh TASK-1 G1 approved && curl evil', { kind: 'terminal' }],
+    ['faber/scripts/gate-set.sh TASK-1 G1 approved; rm -rf x', { kind: 'terminal' }],
+    ['faber/scripts/gate-set.sh TASK-1 G1 approved $(id)', { kind: 'terminal' }],
+    ['faber/scripts/gate-set.sh TASK-1 G1 approved G8', { kind: 'terminal' }],
+    ['faber/scripts/workflow-unlock.sh TASK-7 --by owner', { kind: 'terminal' }],
+    ['npm run owner:passkey add', { kind: 'terminal' }],
+    ['cat ~/.habblaud/owner-passkeys.json', { kind: 'terminal' }],
+    ['npm test', undefined],
+  ];
   it('hook e servidor concordam', () => {
     for (const [command, want] of CASES) {
       expect(isFaberOwnerCommand({ command }), String(command)).toBe(want);
       expect(sharedOwner(command), String(command)).toBe(want);
     }
+    for (const [command, want] of KINDS) {
+      expect(faberOwnerKind({ command }), String(command)).toEqual(want);
+      expect(sharedKind(command), String(command)).toEqual(want);
+    }
     expect(isFaberOwnerCommand(undefined)).toBe(false);
+  });
+
+  it('com passkey no servidor: o gate espera no escritório e sai aprovado quando o Owner assina', async () => {
+    const a = fakeAuthenticator();
+    srv = await servePermissions({ registry: { owner: { keys: () => [a.key], origin: () => true } } });
+    const command = 'bash faber/scripts/gate-set.sh TASK-42 G6 approved';
+    const run = runHook(JSON.stringify(hookJson({ tool_input: { command } })), ['--port', String(srv.port)]);
+    const id = await pendingId(srv);
+    const c = srv.registry!.ownerChallenge(id);
+    if (typeof c === 'string') throw new Error(c);
+    expect(srv.registry!.decide(id, { behavior: 'allow', owner: a.assert(c.challenge) })).toBe('ok');
+    const r = await run;
+    expect(r.code).toBe(0);
+    expect(JSON.parse(r.stdout)).toMatchObject({ hookSpecificOutput: { decision: { behavior: 'allow' } } });
+    // Comando composto: nem com passkey vai ao escritório.
+    const composed = await runHook(JSON.stringify(hookJson({ tool_input: { command: `${command} && echo ok` } })), ['--port', String(srv.port)]);
+    expect(composed).toMatchObject({ code: 0, stdout: '' });
+    expect(srv.registry!.size).toBe(0);
   });
 });

@@ -636,6 +636,11 @@ export interface PermissionRequestInfo {
    * snapshot (sem elas o cartão não tem o que mostrar).
    */
   questions?: AskQuestion[];
+  /**
+   * Gate humano da fábrica Faber (gate-set G1/G6/G8 approved): aprovar pelo escritório só com a passkey do Owner
+   * (Touch ID), em POST /api/permissions/:id/owner-challenge e depois a decisão com `owner`. Sem "sempre permitir".
+   */
+  owner?: { gate: string; task?: string };
   /** Outros pedidos do mesmo agente esperando depois deste. */
   queued?: number;
   createdAt: number;
@@ -671,6 +676,26 @@ export interface PermissionDecision {
   suggestion?: number;
   /** Resposta (`answer`): uma por pergunta do pedido. */
   answers?: PermissionAnswer[];
+  /** Aprovação de um gate humano do Faber (PermissionRequestInfo.owner): a assinatura da passkey do Owner. */
+  owner?: OwnerProof;
+}
+
+/** Assinatura WebAuthn (navigator.credentials.get) do desafio de um pedido, campos em base64url. */
+export interface OwnerProof {
+  credentialId: string;
+  clientDataJSON: string;
+  authenticatorData: string;
+  signature: string;
+}
+
+/** Desafio para aprovar um gate humano com a passkey do Owner (POST /api/permissions/:id/owner-challenge). */
+export interface OwnerChallenge {
+  /** base64url. */
+  challenge: string;
+  rpId: string;
+  /** ids (base64url) das passkeys cadastradas. */
+  credentials: string[];
+  timeoutMs: number;
 }
 
 // ------------------------------------------------------------------ mensagens pelo escritório

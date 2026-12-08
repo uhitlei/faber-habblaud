@@ -18,22 +18,49 @@ export type FaberGate = (typeof FABER_GATES)[number];
 /** Gates humanos: só o Owner aprova (no Faber, confirmar o diálogo do gate-set É a aprovação). */
 export const FABER_HUMAN_GATES: ReadonlySet<string> = new Set(['G1', 'G6', 'G8']);
 
-// Decisões do Owner que o Faber transforma de propósito num diálogo de permissão (h1-bash-guard.sh, regras 8 e 9):
-// aprovar um gate humano com o gate-set e liberar a edição de workflows com o workflow-unlock. Confirmar o diálogo
-// É a aprovação, então o Habblaud nunca as responde (nem pelo celular): fica só o terminal. A mesma regra está no
-// hook de permissão (mod/habblaud-permissoes/hooks/permission-hook.mjs), que não pode importar este arquivo.
+// Decisões do Owner que o Faber transforma de propósito num diálogo de permissão (h1-bash-guard.sh, regras 8 a 10):
+// aprovar um gate humano com o gate-set, liberar a edição de workflows com o workflow-unlock e cadastrar a passkey do
+// Owner no Habblaud. Confirmar o diálogo É a decisão, então:
+// - gate humano (`gate`): o escritório só aprova com a passkey do Owner (Touch ID; server/owner/), e só um gate-set
+//   sozinho, sem nada encadeado (;, &&, |, $(...), redirecionamento): o que a digital aprova é exatamente o gate;
+// - o resto (`terminal`): o Habblaud nunca responde (nem pelo celular), fica só o terminal.
+// A mesma regra está no hook de permissão (mod/habblaud-permissoes/hooks/permission-hook.mjs), que não pode importar
+// este arquivo.
 const GATE_SET = /\bgate-set(\.sh)?\b/;
-const HUMAN_GATE = /\bG(1|6|8)\b/;
+const HUMAN_GATE = /\bG(1|6|8)\b/g;
 const APPROVED = /\bapproved\b/;
 const UNLOCK = /\bworkflow-unlock(\.sh)?\b/;
 const REVOKE = /--revoke\b/;
+const PASSKEY = /\bowner[-:]passkey\b|\bowner-passkeys\.json\b/;
+/** Encadeamento, substituição de comando, redirecionamento ou quebra de linha: mais de um comando na mesma chamada. */
+const COMPOUND = /[;&|<>`\n\r]|\$\(/;
+const TASK = /\bTASK-\d{1,9}\b/;
 
-/** O comando (tool_input.command: texto ou lista de argumentos) é uma decisão do Owner na fábrica Faber? */
+/** Decisão do Owner num comando: o gate humano (com a demanda, quando aparece) ou só no terminal. */
+export type FaberOwnerKind = { kind: 'gate'; gate: FaberGate; task?: string } | { kind: 'terminal' };
+
+function commandText(command: unknown): string {
+  return typeof command === 'string' ? command : Array.isArray(command) ? command.filter((x) => typeof x === 'string').join(' ') : '';
+}
+
+/** O comando (tool_input.command: texto ou lista de argumentos) é uma decisão do Owner na fábrica Faber? Qual? */
+export function faberOwnerKind(command: unknown): FaberOwnerKind | undefined {
+  const cmd = commandText(command);
+  if (!cmd) return undefined;
+  if (PASSKEY.test(cmd)) return { kind: 'terminal' };
+  const gates = new Set(cmd.match(HUMAN_GATE) ?? []);
+  if (GATE_SET.test(cmd) && gates.size && APPROVED.test(cmd)) {
+    if (gates.size > 1 || COMPOUND.test(cmd) || UNLOCK.test(cmd)) return { kind: 'terminal' };
+    const task = TASK.exec(cmd)?.[0];
+    return { kind: 'gate', gate: [...gates][0] as FaberGate, ...(task ? { task } : {}) };
+  }
+  if (UNLOCK.test(cmd) && !REVOKE.test(cmd)) return { kind: 'terminal' };
+  return undefined;
+}
+
+/** O comando é uma decisão do Owner na fábrica Faber (gate humano, workflow-unlock, passkey do Owner)? */
 export function isFaberOwnerCommand(command: unknown): boolean {
-  const cmd = typeof command === 'string' ? command : Array.isArray(command) ? command.filter((x) => typeof x === 'string').join(' ') : '';
-  if (!cmd) return false;
-  if (GATE_SET.test(cmd) && HUMAN_GATE.test(cmd) && APPROVED.test(cmd)) return true;
-  return UNLOCK.test(cmd) && !REVOKE.test(cmd);
+  return faberOwnerKind(command) !== undefined;
 }
 
 /** Estado → gate humano que ele espera (FILA_OWNER do monitor.py). */

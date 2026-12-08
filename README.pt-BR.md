@@ -655,10 +655,29 @@ nada:
 - **Precisa de você:** uma demanda em `ready-for-dev`, `my-review` ou `pr-open` com o G1, G6 ou G8 pendente pisca em
   âmbar (`✋ G6 aguarda você`) e vira aviso; bloqueada fica vermelha, com o motivo na dica da lista lateral.
 
-**Aprovar gate humano é só no terminal.** No Faber, confirmar o diálogo do `gate-set` *é* a sua aprovação do G1/G6/G8
-(e o do `workflow-unlock`, a liberação dos workflows). Por isso esses pedidos nunca aparecem no escritório nem no
-celular: o hook de permissão do Habblaud sai sem decidir e o servidor recusa o pedido mesmo que chegue. Todo o resto
-continua respondível pelo escritório.
+**Gate humano: no terminal, ou no escritório com a sua digital.** No Faber, confirmar o diálogo do `gate-set` *é* a
+sua aprovação do G1/G6/G8. De fábrica, esses pedidos nunca aparecem no escritório nem no celular: o hook de permissão
+do Habblaud sai sem decidir e o servidor recusa o pedido mesmo que chegue.
+
+Para aprovar também pelo escritório, cadastre uma passkey (Touch ID) **no seu terminal**:
+
+```bash
+npm run owner:passkey add
+```
+
+Ele abre uma página temporária em `http://localhost:<porta>`; crie a passkey lá e digite no terminal o código de 6
+dígitos que ela mostra. Daí em diante, um `gate-set ... G1|G6|G8 approved` sozinho aparece no cartão do agente com o
+botão **Aprovar G6 com Touch ID**: o servidor manda um desafio de uso único (2 minutos) e só aceita a assinatura de uma
+passkey cadastrada, feita com a sua digital, vinda de `http://localhost:4747` (abra o escritório por **localhost**, não
+127.0.0.1; o celular continua no terminal). Cada aprovação vai para `~/.habblaud/owner-audit.log`. Recusar não pede a
+digital. `npm run owner:passkey list` e `remove <n>` cuidam das chaves.
+
+O que continua só no terminal: `workflow-unlock`, um `gate-set` com qualquer coisa encadeada (`&&`, `;`, `|`, `$(...)`)
+ou com mais de um gate, e o próprio cadastro. Por que segura um agente que roda com o seu usuário: aprovar exige o
+sensor físico; cadastrar exige um terminal de verdade (TTY) e o código da página; o arquivo das chaves
+(`owner-passkeys.json`, só chaves públicas, permissão 600) é ignorado se outros puderem escrever nele; e o guarda-vidas
+do Faber (h1/h2) nega aos agentes qualquer comando ou edição que toque no cadastro, nas chaves ou no registro. Um agente
+com shell livre ainda poderia mudar o código do próprio Habblaud, o mesmo limite dos hooks do Faber.
 
 Desligue com `HABBLAUD_FABER=0`. No Docker fica de fora, porque as pastas dos projetos não são montadas.
 

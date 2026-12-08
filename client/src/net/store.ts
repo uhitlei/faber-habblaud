@@ -5,7 +5,7 @@
 // Também cuida da reconexão: quando o navegador desiste do stream (EventSource fechado após erro HTTP,
 // ex.: servidor reiniciando atrás de um proxy), tenta de novo com espera crescente.
 import type { AppearanceParts } from '../../../shared/appearance';
-import type { Activity, AgentDetail, AgentInfo, FeedItem, Notice, OfficeSnapshot, OutboxMessage, PermissionDecision, PermissionRequestInfo, RoomInfo } from '../../../shared/types';
+import type { Activity, AgentDetail, AgentInfo, FeedItem, Notice, OfficeSnapshot, OutboxMessage, OwnerChallenge, PermissionDecision, PermissionRequestInfo, RoomInfo } from '../../../shared/types';
 import { DemoSimulator } from '../../../shared/demo/simulator';
 import { tr } from '../../../shared/i18n';
 
@@ -267,6 +267,23 @@ export class OfficeStore {
       // Resposta sem JSON (ex.: guard): usa a mensagem padrão.
     }
     return tr('Não foi possível responder (erro {0}).', [res.status]);
+  }
+
+  /**
+   * Desafio da passkey do Owner para aprovar um gate humano do Faber. Devolve o desafio ou a mensagem de erro.
+   */
+  async ownerChallenge(id: string): Promise<OwnerChallenge | string> {
+    if (this.mock || this.replay) return tr('Aprovar gate humano com a passkey só funciona com o escritório ao vivo.');
+    const res = await fetch(`/api/permissions/${encodeURIComponent(id)}/owner-challenge`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    let body: unknown;
+    try {
+      body = await res.json();
+    } catch {
+      body = undefined;
+    }
+    if (res.ok && body && typeof body === 'object') return body as OwnerChallenge;
+    const err = (body as { error?: unknown } | undefined)?.error;
+    return typeof err === 'string' ? err : tr('Não foi possível responder (erro {0}).', [res.status]);
   }
 
   /**

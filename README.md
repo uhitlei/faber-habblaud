@@ -656,10 +656,29 @@ shows the factory next to the agents, reading the tasks' `state.yaml` files — 
 - **Needs you:** a task in `ready-for-dev`, `my-review` or `pr-open` with G1, G6 or G8 pending blinks amber
   (`✋ G6 is waiting for you`) and raises a notice; a blocked task turns red, with the reason in the sidebar tooltip.
 
-**Human gates are approved in the terminal only.** In Faber, confirming the `gate-set` dialog *is* your G1/G6/G8
-approval (and the `workflow-unlock` one, the workflow unlock). So those requests never show up in the office or on
-the phone: Habblaud's permission hook exits without deciding and the server refuses the request even if it arrives.
-Everything else can still be answered from the office.
+**Human gates: in the terminal, or in the office with your fingerprint.** In Faber, confirming the `gate-set` dialog
+*is* your G1/G6/G8 approval. Out of the box those requests never show up in the office or on the phone: Habblaud's
+permission hook exits without deciding and the server refuses the request even if it arrives.
+
+To approve them from the office too, enroll a passkey (Touch ID) **in your own terminal**:
+
+```bash
+npm run owner:passkey add
+```
+
+It opens a temporary page on `http://localhost:<port>`; create the passkey there and type the 6-digit code it shows
+back in the terminal. From then on a lone `gate-set ... G1|G6|G8 approved` shows up in the agent's card with an
+**Approve G6 with Touch ID** button: the server sends a single-use challenge (2 minutes) and only accepts the signature
+of an enrolled passkey made with your fingerprint, from `http://localhost:4747` (open the office at **localhost**, not
+127.0.0.1; the phone keeps using the terminal). Each approval goes to `~/.habblaud/owner-audit.log`. Refusing needs no
+fingerprint. `npm run owner:passkey list` and `remove <n>` manage the keys.
+
+What still only goes through the terminal: `workflow-unlock`, a `gate-set` with anything chained to it (`&&`, `;`,
+`|`, `$(...)`) or with more than one gate, and the enrollment itself. Why it holds against an agent running as your
+user: the approval needs the physical sensor; enrolling needs a real terminal (TTY) plus the code from the page; the
+keys file (`owner-passkeys.json`, public keys only, mode 600) is ignored if others can write to it; and Faber's guard
+(h1/h2) denies agents any command or edit that touches the enrollment, the keys or the audit log. An agent with an
+arbitrary shell could still change Habblaud's own code, the same limit as Faber's hooks.
 
 Turn it off with `HABBLAUD_FABER=0`. It stays off in Docker, which doesn't mount the project folders.
 
